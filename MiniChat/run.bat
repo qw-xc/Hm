@@ -1,5 +1,5 @@
 @echo off
-REM Просто запустить chat.py напрямую без сборки exe.
-REM Удобно для отладки - сразу видно ошибку.
+REM Quick run: install deps and launch chat.py without building exe
+py -m pip install --quiet paho-mqtt cryptography sounddevice numpy
 py chat.py
 pause
