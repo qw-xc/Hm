@@ -103,11 +103,22 @@ class VoiceManager:
             return
         try:
             def callback(indata, frames, time_info, status):
-                if not self.transmitting:
-                    return
+                # Берём сырой моно и применяем громкость
                 data = indata[:, 0].astype(np.float32) * self.mic_volume
                 data = np.clip(data, -32768, 32767).astype(np.int16)
-                self.app.publish_voice(data.tobytes())
+                pcm_bytes = data.tobytes()
+
+                # Режим теста: пишем в буфер эха (без отправки в сеть)
+                if self.app.mic_test_active:
+                    try:
+                        self.app._mic_test_buffer.put_nowait(pcm_bytes)
+                    except queue.Full:
+                        pass
+                    return
+
+                # Обычный режим: передаём собеседнику только если включён мик
+                if self.transmitting:
+                    self.app.publish_voice(pcm_bytes)
 
             self._in_stream = sd.InputStream(
                 samplerate=VOICE_SR, channels=1, dtype="int16",
@@ -211,6 +222,9 @@ class ChatApp:
 
         self.voice = VoiceManager(self)
         self.peer_speaking_until = 0  # для индикатора
+        self.mic_test_active = False  # режим самотеста микрофона
+        self._mic_test_buffer = queue.Queue(maxsize=20)
+        self._mic_test_thread = None
 
         self.root = tk.Tk()
         self.root.title("MiniChat")
@@ -462,11 +476,34 @@ class ChatApp:
             self.log_system("Аудиоустройства обновлены")
             win.destroy()
 
-        tk.Button(win, text="Применить устройства",
+        btns = tk.Frame(win, bg=bg)
+        btns.pack(pady=14)
+
+        tk.Button(btns, text="Применить устройства",
                   command=apply_devices,
                   bg="#5865f2", fg="white", relief="flat",
                   font=("Segoe UI", 10, "bold"), padx=12, pady=6,
-                  cursor="hand2").pack(pady=18)
+                  cursor="hand2").pack(side="left", padx=4)
+
+        # тест микрофона
+        test_btn = tk.Button(btns, text="🎤 Тест микрофона",
+                             bg="#404249", fg="white", relief="flat",
+                             font=("Segoe UI", 10, "bold"), padx=12, pady=6,
+                             cursor="hand2")
+        test_btn.config(command=lambda: self.toggle_mic_test(test_btn))
+        test_btn.pack(side="left", padx=4)
+
+        tk.Label(win,
+                 text="⚠ Тест микрофона: твой голос вернётся тебе в наушники\n"
+                      "с задержкой 0.5 сек. Используй ТОЛЬКО в наушниках!",
+                 bg=bg, fg="#80848e", font=("Segoe UI", 8),
+                 justify="center").pack(pady=(0, 8))
+
+        # выключить тест при закрытии окна настроек
+        def on_close_settings():
+            self.mic_test_active = False
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", on_close_settings)
 
     def _set_mic_vol(self, v):
         try:
@@ -479,6 +516,44 @@ class ChatApp:
             self.voice.speaker_volume = float(v) / 100.0
         except ValueError:
             pass
+
+    # ---------- ТЕСТ МИКРОФОНА (echo loopback) ----------
+    def toggle_mic_test(self, btn):
+        """Включает/выключает режим, в котором микрофон шлёт звук обратно
+        в наушники с небольшой задержкой. Полезно для проверки."""
+        if not VOICE_OK:
+            return
+
+        if self.mic_test_active:
+            # выключаем
+            self.mic_test_active = False
+            btn.config(text="🎤 Тест микрофона",
+                       bg="#404249", fg="white")
+            return
+
+        # включаем
+        self.mic_test_active = True
+        btn.config(text="🛑 Остановить тест", bg="#5865f2", fg="white")
+
+        # очищаем буфер
+        while not self._mic_test_buffer.empty():
+            try:
+                self._mic_test_buffer.get_nowait()
+            except queue.Empty:
+                break
+
+        def worker():
+            import time
+            time.sleep(0.5)  # задержка ~0.5 сек, чтобы услышать эхо
+            while self.mic_test_active:
+                try:
+                    chunk = self._mic_test_buffer.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                self.voice.push_audio(chunk)
+
+        self._mic_test_thread = threading.Thread(target=worker, daemon=True)
+        self._mic_test_thread.start()
 
     # ---------- ПОДКЛЮЧЕНИЕ ----------
     def connect(self):
